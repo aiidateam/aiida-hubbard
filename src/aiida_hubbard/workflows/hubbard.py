@@ -63,11 +63,12 @@ def validate_inputs(inputs, _):
     if nspin not in [1, 2]:
         return f'nspin=`{nspin}` is not implemented in the `hp.x` code.'
 
-    if inputs['reuse_relax_density'].value and 'relax' in inputs:
+    if inputs.get('reuse_relax_density') and 'relax' in inputs:
         if 'parent_folder' in inputs['scf']['pw']:
             return 'Cannot specify both `reuse_relax_density` and `scf.pw.parent_folder`.'
         relax_parameters = inputs['relax']['base_relax']['pw']['parameters'].get_dict()
-        if relax_parameters.get('CONTROL', {}).get('disk_io', '').lower() in ('minimal', 'none'):
+        disk_io = relax_parameters.get('CONTROL', {}).get('disk_io', '')
+        if not isinstance(disk_io, str) or disk_io.strip().lower() in ('minimal', 'none'):
             return 'The relaxation must save the charge density when `reuse_relax_density` is enabled.'
         if relax_parameters.get('SYSTEM', {}).get('nspin', 1) != nspin:
             return 'The relaxation and SCF must use the same `nspin` when `reuse_relax_density` is enabled.'
@@ -481,6 +482,8 @@ class SelfConsistentHubbardWorkChain(WorkChain, ProtocolMixin):
     def inspect_relax(self):
         """Verify that the PwRelaxWorkChain finished successfully."""
         workchain = self.ctx.workchains_relax[-1]
+        if self.inputs.reuse_relax_density.value and self.should_clean_workdir():
+            self.ctx.relax_to_clean = workchain
 
         if not workchain.is_finished_ok:
             self.report(f'PwRelaxWorkChain failed with exit status {workchain.exit_status}')
@@ -750,13 +753,27 @@ class SelfConsistentHubbardWorkChain(WorkChain, ProtocolMixin):
         return self.inputs.clean_workdir.value
 
     def clean_iteration(self):
-        """Clean all work directiories of the current iteration."""
+        """Clean all work directories of the current iteration."""
+        self._clean_workdirs(self.node)
+        self.ctx.pop('relax_to_clean', None)
+
+    def on_terminated(self):
+        """Clean the deferred relaxation if the iteration ended before `clean_iteration`."""
+        super().on_terminated()
+        if 'relax_to_clean' in self.ctx:
+            self._clean_workdirs(self.ctx.relax_to_clean)
+
+    def _clean_workdirs(self, workchain):
+        """Clean the remote folders of the calculations called by a workchain."""
         cleaned_calcs = []
 
-        for called_descendant in self.node.called_descendants:
+        for called_descendant in workchain.called_descendants:
             if isinstance(called_descendant, orm.CalcJobNode):
                 try:
-                    called_descendant.outputs.remote_folder._clean()
+                    folder = getattr(called_descendant.outputs, 'remote_folder', None)
+                    if folder is None or folder.is_cleaned:
+                        continue
+                    folder._clean()
                     cleaned_calcs.append(called_descendant.pk)
                 except (IOError, OSError, KeyError):
                     pass
