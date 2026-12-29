@@ -39,6 +39,7 @@ def test_default(fixture_code, data_regression, generate_hubbard_structure, seri
         {'relax_frequency': 3},
         {'max_iterations': 1},
         {'meta_convergence': False},
+        {'reuse_relax_density': True},
         {'clean_workdir': False},
     ),
 )

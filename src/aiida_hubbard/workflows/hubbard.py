@@ -63,6 +63,16 @@ def validate_inputs(inputs, _):
     if nspin not in [1, 2]:
         return f'nspin=`{nspin}` is not implemented in the `hp.x` code.'
 
+    if inputs.get('reuse_relax_density') and 'relax' in inputs:
+        if 'parent_folder' in inputs['scf']['pw']:
+            return 'Cannot specify both `reuse_relax_density` and `scf.pw.parent_folder`.'
+        relax_parameters = inputs['relax']['base_relax']['pw']['parameters'].get_dict()
+        disk_io = relax_parameters.get('CONTROL', {}).get('disk_io', '')
+        if not isinstance(disk_io, str) or disk_io.strip().lower() in ('minimal', 'none'):
+            return 'The relaxation must save the charge density when `reuse_relax_density` is enabled.'
+        if relax_parameters.get('SYSTEM', {}).get('nspin', 1) != nspin:
+            return 'The relaxation and SCF must use the same `nspin` when `reuse_relax_density` is enabled.'
+
 
 class SelfConsistentHubbardWorkChain(WorkChain, ProtocolMixin):
     """Workchain computing the self-consistent Hubbard parameters of a structure.
@@ -123,6 +133,8 @@ class SelfConsistentHubbardWorkChain(WorkChain, ProtocolMixin):
             help='If specified, it performs a nearest neighbour analysis and feed the radius to hp.x')
         spec.input('relax_frequency', valid_type=orm.Int, required=False, validator=validate_positive,
             help='Integer value referring to the number of iterations to wait before performing the `relax` step.')
+        spec.input('reuse_relax_density', valid_type=orm.Bool, default=lambda: orm.Bool(False),
+            help='Start the SCF with smearing from the charge density of the relaxation in the same iteration.')
         spec.expose_inputs(PwRelaxWorkChain, namespace='relax',
             exclude=('clean_workdir', 'structure'),
             namespace_options={'required': False, 'populate_defaults': False,
@@ -265,6 +277,7 @@ class SelfConsistentHubbardWorkChain(WorkChain, ProtocolMixin):
         builder.radial_analysis = orm.Dict(inputs['radial_analysis'])
         builder.max_iterations = orm.Int(inputs['max_iterations'])
         builder.meta_convergence = orm.Bool(inputs['meta_convergence'])
+        builder.reuse_relax_density = orm.Bool(inputs['reuse_relax_density'])
         builder.clean_workdir = orm.Bool(inputs['clean_workdir'])
 
         return builder
@@ -458,7 +471,8 @@ class SelfConsistentHubbardWorkChain(WorkChain, ProtocolMixin):
     def run_relax(self):
         """Run the PwRelaxWorkChain to run a relax PwCalculation."""
         inputs = self.get_inputs(PwRelaxWorkChain, 'relax')
-        inputs.clean_workdir = self.inputs.clean_workdir
+        # Defer cleanup to clean_iteration until the SCF has read the relaxed density.
+        inputs.clean_workdir = orm.Bool(False) if self.inputs.reuse_relax_density.value else self.inputs.clean_workdir
         inputs.metadata.call_link_label = f'iteration_{self.ctx.iteration:02d}_relax'
 
         running = self.submit(PwRelaxWorkChain, **inputs)
@@ -468,12 +482,16 @@ class SelfConsistentHubbardWorkChain(WorkChain, ProtocolMixin):
     def inspect_relax(self):
         """Verify that the PwRelaxWorkChain finished successfully."""
         workchain = self.ctx.workchains_relax[-1]
+        if self.inputs.reuse_relax_density.value and self.should_clean_workdir():
+            self.ctx.relax_to_clean = workchain
 
         if not workchain.is_finished_ok:
             self.report(f'PwRelaxWorkChain failed with exit status {workchain.exit_status}')
             return self.exit_codes.ERROR_SUB_PROCESS_FAILED_RELAX.format(iteration=self.ctx.iteration)
 
         self.ctx.current_hubbard_structure = workchain.outputs.output_structure
+        if self.inputs.reuse_relax_density.value:
+            self.ctx.relax_folder = workchain.outputs.remote_folder
 
     def run_scf_smearing(self):
         """Run an scf `PwBaseWorkChain` with smeared occupations.
@@ -490,6 +508,13 @@ class SelfConsistentHubbardWorkChain(WorkChain, ProtocolMixin):
         parameters['ELECTRONS']['conv_thr'] = parameters['ELECTRONS'].get(
             'conv_thr', self.defaults.conv_thr_preconverge
         )
+        if 'relax_folder' in self.ctx:
+            # Consume the folder once. A later iteration may skip the relaxation.
+            inputs.pw.parent_folder = self.ctx.pop('relax_folder')
+            parameters['CONTROL']['restart_mode'] = 'from_scratch'
+            parameters['ELECTRONS']['startingpot'] = 'file'
+            parameters['ELECTRONS'].pop('startingwfc', None)
+
         inputs.pw.parameters = orm.Dict(parameters)
         inputs.metadata.call_link_label = f'iteration_{self.ctx.iteration:02d}_scf_smearing'
 
@@ -728,13 +753,27 @@ class SelfConsistentHubbardWorkChain(WorkChain, ProtocolMixin):
         return self.inputs.clean_workdir.value
 
     def clean_iteration(self):
-        """Clean all work directiories of the current iteration."""
+        """Clean all work directories of the current iteration."""
+        self._clean_workdirs(self.node)
+        self.ctx.pop('relax_to_clean', None)
+
+    def on_terminated(self):
+        """Clean the deferred relaxation if the iteration ended before `clean_iteration`."""
+        super().on_terminated()
+        if 'relax_to_clean' in self.ctx:
+            self._clean_workdirs(self.ctx.relax_to_clean)
+
+    def _clean_workdirs(self, workchain):
+        """Clean the remote folders of the calculations called by a workchain."""
         cleaned_calcs = []
 
-        for called_descendant in self.node.called_descendants:
+        for called_descendant in workchain.called_descendants:
             if isinstance(called_descendant, orm.CalcJobNode):
                 try:
-                    called_descendant.outputs.remote_folder._clean()
+                    folder = getattr(called_descendant.outputs, 'remote_folder', None)
+                    if folder is None or folder.is_cleaned:
+                        continue
+                    folder._clean()
                     cleaned_calcs.append(called_descendant.pk)
                 except (IOError, OSError, KeyError):
                     pass

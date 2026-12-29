@@ -121,6 +121,14 @@ def test_validate_invalid_positve_input(generate_workchain_hubbard, generate_inp
 
 
 @pytest.mark.usefixtures('aiida_profile')
+def test_validate_inputs_without_reuse_relax_density(generate_inputs_hubbard):
+    """Exposed inputs can be validated before defaults are populated."""
+    from aiida_hubbard.workflows.hubbard import validate_inputs
+
+    assert validate_inputs(generate_inputs_hubbard(), None) is None
+
+
+@pytest.mark.usefixtures('aiida_profile')
 def test_setup(generate_workchain_hubbard, generate_inputs_hubbard):
     """Test `SelfConsistentHubbardWorkChain.setup`."""
     inputs = generate_inputs_hubbard()
@@ -451,6 +459,106 @@ def test_outline(
     process.run_results()
     assert 'hubbard_structure' in process.outputs
     assert process.outputs['hubbard_structure'] == process.ctx.workchains_hp[-1].outputs['hubbard_structure']
+
+
+@pytest.mark.parametrize(
+    ('parameters', 'match'),
+    (
+        ({'CONTROL': {'calculation': 'relax', 'disk_io': 'none'}}, 'save the charge density'),
+        ({'CONTROL': {'calculation': 'relax', 'disk_io': 'minimal'}}, 'save the charge density'),
+        ({'CONTROL': {'calculation': 'relax', 'disk_io': 'MINIMAL  '}}, 'save the charge density'),
+        ({'CONTROL': {'calculation': 'relax'}, 'SYSTEM': {'nspin': 2}}, 'same `nspin`'),
+    ),
+)
+@pytest.mark.usefixtures('aiida_profile')
+def test_incompatible_relax_density(generate_workchain_hubbard, generate_inputs_hubbard, parameters, match):
+    """Reject relaxation settings incompatible with reusing the density."""
+    inputs = generate_inputs_hubbard()
+    inputs['reuse_relax_density'] = Bool(True)
+    relax = inputs['relax']['base_relax']
+    relax['pw'] = dict(relax['pw'], parameters=Dict(parameters))
+    with pytest.raises(ValueError, match=match):
+        generate_workchain_hubbard(inputs=inputs)
+
+
+@pytest.mark.usefixtures('aiida_profile')
+def test_reuse_relax_density_with_parent(
+    generate_workchain_hubbard, generate_inputs_hubbard, generate_scf_workchain_node
+):
+    """Do not silently replace an explicit parent folder."""
+    inputs = generate_inputs_hubbard()
+    inputs['reuse_relax_density'] = Bool(True)
+    inputs['scf']['pw'] = dict(
+        inputs['scf']['pw'], parent_folder=generate_scf_workchain_node(remote_folder=True).outputs.remote_folder
+    )
+    with pytest.raises(ValueError, match='scf.pw.parent_folder'):
+        generate_workchain_hubbard(inputs=inputs)
+
+
+@pytest.mark.parametrize('reuse', (False, True))
+@pytest.mark.usefixtures('aiida_profile')
+def test_reuse_relax_density(generate_workchain_hubbard, generate_inputs_hubbard, generate_scf_workchain_node, reuse):
+    """Only the smearing SCF immediately following a relaxation can reuse its density."""
+    inputs = generate_inputs_hubbard()
+    inputs['relax_frequency'] = Int(2)
+    if reuse:
+        inputs['reuse_relax_density'] = Bool(True)
+    process = generate_workchain_hubbard(inputs=inputs)
+    process.setup()
+    process.update_iteration()
+    assert not process.should_run_relax()
+
+    process.update_iteration()
+    assert process.should_run_relax()
+    relax = load_node(process.run_relax()['workchains_relax'].pk)
+    assert relax.inputs.clean_workdir.value is not reuse
+
+    relaxed = generate_scf_workchain_node(relax=True, remote_folder=True)
+    process.ctx.workchains_relax = [relaxed]
+    assert process.inspect_relax() is None
+    scf = load_node(process.run_scf_smearing()['workchains_scf'].pk)
+    parameters = scf.inputs.pw.parameters.get_dict()
+    if reuse:
+        assert scf.inputs.pw.parent_folder == relaxed.outputs.remote_folder
+        assert parameters['CONTROL']['restart_mode'] == 'from_scratch'
+        assert parameters['ELECTRONS']['startingpot'] == 'file'
+        assert 'startingwfc' not in parameters['ELECTRONS']
+    else:
+        assert 'parent_folder' not in scf.inputs.pw
+        assert 'startingpot' not in parameters['ELECTRONS']
+
+    process.update_iteration()
+    assert not process.should_run_relax()
+    scf = load_node(process.run_scf_smearing()['workchains_scf'].pk)
+    assert 'parent_folder' not in scf.inputs.pw
+    assert 'startingpot' not in scf.inputs.pw.parameters.get_dict()['ELECTRONS']
+
+
+@pytest.mark.usefixtures('aiida_profile')
+@pytest.mark.parametrize(('reuse', 'clean'), ((True, True), (True, False), (False, True)))
+def test_failed_relax_cleanup(
+    generate_workchain_hubbard, generate_inputs_hubbard, generate_scf_workchain_node, monkeypatch, reuse, clean
+):
+    """Only clean the relaxation folders whose cleanup was deferred."""
+    from aiida.orm import RemoteData
+    from plumpy.base.utils import call_with_super_check
+
+    inputs = generate_inputs_hubbard()
+    inputs.update(reuse_relax_density=Bool(reuse), clean_workdir=Bool(clean))
+    process = generate_workchain_hubbard(inputs)
+    process.setup()
+    process.update_iteration()
+    relax = generate_scf_workchain_node(relax=True, remote_folder=True, exit_status=1)
+    process.ctx.workchains_relax = [relax]
+    folder = relax.outputs.remote_folder
+    cleaned = []
+    monkeypatch.setattr(
+        type(relax), 'called_descendants', property(lambda self: [folder.creator] if self == relax else [])
+    )
+    monkeypatch.setattr(RemoteData, '_clean', lambda self: cleaned.append(self.pk))
+    assert process.inspect_relax() == process.exit_codes.ERROR_SUB_PROCESS_FAILED_RELAX.format(iteration=1)
+    call_with_super_check(process.on_terminated)
+    assert cleaned == ([folder.pk] if reuse and clean else [])
 
 
 @pytest.mark.usefixtures('aiida_profile')
