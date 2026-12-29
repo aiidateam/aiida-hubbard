@@ -109,6 +109,7 @@ relax:
         O: O<md5=721f9895631356f7d4610e60de16fd63>
   max_meta_convergence_iterations: 5
   meta_convergence: true
+reuse_relax_density: false
 scf:
   kpoints_distance: 0.4
   kpoints_force_parity: false
